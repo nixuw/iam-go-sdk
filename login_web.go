@@ -357,8 +357,10 @@ func (m *sessionManager) refresh(ctx context.Context, id string, rec *sessionRec
 	}
 	result, err := m.l.Refresh(ctx, rec.RefreshToken)
 	switch {
-	case err == nil && result.User != nil && result.User.Subject != rec.User.Subject:
-		err = errors.New("the refreshed ID token names another user")
+	case err == nil && result.User != nil && (result.User.Subject != rec.User.Subject ||
+		result.User.AccountType != rec.User.AccountType || result.User.TenantID != rec.User.TenantID):
+		// The account type and the tenant of an account never change.
+		err = errors.New("the refreshed ID token names another user, account type or tenant")
 		fallthrough
 	case errors.Is(err, ErrLoginRequired), errors.Is(err, ErrInvalidToken):
 		// IAM no longer stands behind this session: the user was disabled,
@@ -387,6 +389,10 @@ func (m *sessionManager) refresh(ctx context.Context, id string, rec *sessionRec
 		// Profile data may have changed; the authentication facts stay.
 		next.User.Name, next.User.PreferredUsername = result.User.Name, result.User.PreferredUsername
 		next.User.Email, next.User.EmailVerified = result.User.Email, result.User.EmailVerified
+		// So may the identity within the tenant (an administrator appointed
+		// or dismissed) and the tenant's name and login domain.
+		next.User.Identity = result.User.Identity
+		next.User.TenantName, next.User.TenantDomain = result.User.TenantName, result.User.TenantDomain
 	}
 	next.RetryAt, next.LeaseUntil = time.Time{}, time.Time{}
 	// The new refresh token replaces the old one in a single write. If the
@@ -406,7 +412,8 @@ func (m *sessionManager) refresh(ctx context.Context, id string, rec *sessionRec
 	return &next, nil
 }
 
-// load reads a session. A missing or unreadable session is (nil, nil, nil).
+// load reads a session. A missing or unreadable session is (nil, nil, nil),
+// and so is one whose user has no valid identity.
 func (m *sessionManager) load(ctx context.Context, id string) (*sessionRecord, []byte, error) {
 	key := sessionKeyPrefix + id
 	raw, err := m.store.Get(ctx, key)
@@ -418,6 +425,12 @@ func (m *sessionManager) load(ctx context.Context, id string) (*sessionRecord, [
 	}
 	var rec sessionRecord
 	if err := m.decode(ctx, key, raw, &rec); err != nil {
+		return nil, nil, nil
+	}
+	if ValidateIdentity(rec.User.AccountType, rec.User.Identity, rec.User.TenantID) != nil {
+		// A session stored before identities carried the account type and
+		// the tenant: it is no session, the user signs in again.
+		_ = m.store.Delete(ctx, key)
 		return nil, nil, nil
 	}
 	return &rec, raw, nil
@@ -525,6 +538,9 @@ func (m *sessionManager) fail(ctx context.Context, err error, status int) *webfl
 		}
 	case errors.As(err, &oe) && oe.Code == "invalid_grant":
 		res.Code, res.Description = "invalid_grant", "the sign-in could not be completed; start again"
+		res.Status = pick(status, http.StatusBadRequest)
+	case errors.Is(err, ErrInvalidIdentity):
+		res.Code, res.Description = "invalid_token", "the identity IAM issued for this account cannot be used here"
 		res.Status = pick(status, http.StatusBadRequest)
 	case errors.Is(err, ErrInvalidToken):
 		res.Code, res.Description = "invalid_token", "the sign-in could not be completed"

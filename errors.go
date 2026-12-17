@@ -44,7 +44,38 @@ var (
 	// ErrTargetMismatch reports a request made with a target-bound client to
 	// an address outside Target.BaseURL.
 	ErrTargetMismatch = errors.New("iam: request is not addressed to the bound target")
+	// ErrInvalidIdentity reports identity claims that IAM would never issue:
+	// the account type is missing or unknown, the identity does not belong
+	// to the account type, a tenant account has no tenant, or a platform
+	// account has one. A token or UserInfo response with such claims gives
+	// no identity at all; this is also what happens to everything issued
+	// before the identity claims existed. An error matching
+	// ErrInvalidIdentity also matches ErrInvalidToken.
+	ErrInvalidIdentity error = invalidIdentityError{}
+	// ErrInvalidTenantID reports a tenant ID that is not a decimal number
+	// greater than 1.
+	ErrInvalidTenantID = errors.New("iam: invalid tenant ID")
+	// ErrTenantMismatch reports that the business tenant a request asked for
+	// is not one the signed-in account may work in: a tenant account naming
+	// another tenant than its own, or a malformed value. Answer it with HTTP
+	// 409 and the code TENANT_CONTEXT_MISMATCH.
+	ErrTenantMismatch = errors.New("iam: the requested business tenant does not match the signed-in account")
+	// ErrTenantRequired reports an operation that needs a business tenant
+	// while the platform administrator has not entered one. Answer it with
+	// HTTP 409 and the code TENANT_REQUIRED.
+	ErrTenantRequired = errors.New("iam: a business tenant is required")
+	// ErrInvalidOperator reports an operator context (who a service acts
+	// for, in which tenant and mode) that is incomplete or malformed.
+	ErrInvalidOperator = errors.New("iam: invalid operator context")
 )
+
+// invalidIdentityError is the type of ErrInvalidIdentity: an invalid
+// identity is a special case of an invalid token.
+type invalidIdentityError struct{}
+
+func (invalidIdentityError) Error() string { return "iam: invalid identity claims" }
+
+func (invalidIdentityError) Is(target error) bool { return target == ErrInvalidToken }
 
 // ConfigError describes one invalid configuration field.
 type ConfigError struct {
@@ -158,6 +189,9 @@ type BearerError struct {
 	Scope string
 	// Realm is the resource identifier of the application that refused.
 	Realm string
+
+	// identity marks an invalid_token that is about the identity claims.
+	identity bool
 }
 
 // Error implements the error interface.
@@ -173,11 +207,14 @@ func (e *BearerError) Error() string {
 }
 
 // Is maps the error to ErrNoToken, ErrInvalidToken, ErrInsufficientScope or
-// ErrUnavailable.
+// ErrUnavailable. A token refused for its identity claims matches
+// ErrInvalidIdentity as well as ErrInvalidToken.
 func (e *BearerError) Is(target error) bool {
 	switch target {
 	case ErrNoToken:
 		return e.Code == ""
+	case ErrInvalidIdentity:
+		return e.Code == codeInvalidToken && e.identity
 	case ErrInvalidToken:
 		return e.Code == codeInvalidToken
 	case ErrInsufficientScope:

@@ -7,6 +7,12 @@
 //	})
 //	token := iss.ServiceToken("urn:example:app:orders", "svc_caller", "order.read")
 //
+// Users and user-delegated tokens carry the identity claims of IAM (account
+// type, identity, tenant). Unless a test says otherwise they are those of an
+// ordinary employee of DefaultTenantID; PlatformAdmin, TenantAdmin and
+// TenantUser build the three identities, and LegacyUser and the Claims
+// overrides build what the SDK must refuse.
+//
 // The fake serves the discovery document and the JWKS, signs access tokens
 // with any content, and implements the protocol endpoints the SDK talks to
 // (authorization, token, userinfo, logout, revocation, introspection) with
@@ -128,6 +134,25 @@ type User struct {
 	EmailVerified bool
 	// AMR lists how the user authenticated; the default is ["pwd"].
 	AMR []string
+
+	// AccountType, Identity, TenantID, TenantName and TenantDomain become
+	// the identity claims (account_type, identity, tenant_id, tenant_name,
+	// tenant_domain) of the ID token, the UserInfo response and the tokens
+	// of the sign-in, whatever the scopes. Fields left empty are filled in
+	// so that the identity is valid: a User that sets none of them is an
+	// ordinary employee (TENANT, TENANT_USER) of DefaultTenantID. The
+	// constructors PlatformAdmin, TenantAdmin and TenantUser set them for
+	// the three identities. Fields that are set are issued as they are, so a
+	// contradiction (a platform account with a tenant, say) is issued too.
+	AccountType  string
+	Identity     string
+	TenantID     int64
+	TenantName   string
+	TenantDomain string
+	// Claims adds or replaces claims of the ID token and the UserInfo
+	// response; a nil value removes a claim. Use it for identities the real
+	// IAM would never issue, e.g. WithoutIdentity() or {"tenant_id": 0}.
+	Claims map[string]any
 }
 
 // Token describes an access token to sign with AccessToken.
@@ -139,6 +164,16 @@ type Token struct {
 	Audience  string
 	Principal string
 	Scopes    []string
+	// AccountType, Identity, TenantID, TenantName and TenantDomain become
+	// the identity claims of a user-delegated token (Principal "user"), with
+	// the same defaults as the fields of User: none of them set means an
+	// ordinary employee of DefaultTenantID. A system token carries no
+	// identity claims and ignores these fields.
+	AccountType  string
+	Identity     string
+	TenantID     int64
+	TenantName   string
+	TenantDomain string
 	// Lifetime defaults to 15 minutes; IssuedAt defaults to now. A token
 	// that expired long ago is {IssuedAt: an hour ago}.
 	Lifetime time.Duration
@@ -146,7 +181,9 @@ type Token struct {
 	// Header adds or replaces protected header parameters, e.g. "typ".
 	Header map[string]any
 	// Claims adds or replaces claims; a nil value removes a claim. Use it
-	// for tokens the real IAM would never issue, e.g. an array "aud".
+	// for tokens the real IAM would never issue, e.g. an array "aud", a
+	// user-delegated token without identity claims (WithoutIdentity()) or
+	// with contradictory ones.
 	Claims map[string]any
 	// KeyID signs with that key instead of the active one. It may name a
 	// retired key.
@@ -315,14 +352,11 @@ func (i *Issuer) AccessToken(t Token) string {
 	}
 	if t.Principal == "user" {
 		claims["sid"], claims["auth_time"] = "fake-session", issued.Unix()
-	}
-	for k, v := range t.Claims {
-		if v == nil {
-			delete(claims, k)
-		} else {
+		for k, v := range identityClaims(t.AccountType, t.Identity, t.TenantID, t.TenantName, t.TenantDomain) {
 			claims[k] = v
 		}
 	}
+	override(claims, t.Claims)
 	header := map[string]any{"typ": "at+jwt"}
 	for k, v := range t.Header {
 		header[k] = v
@@ -345,9 +379,22 @@ func (i *Issuer) ServiceToken(audience, clientID string, scopes ...string) strin
 	return i.AccessToken(Token{Subject: clientID, ClientID: clientID, Audience: audience, Principal: "service", Scopes: scopes})
 }
 
-// UserToken signs a user-delegated token: clientID acts for the user.
+// UserToken signs a user-delegated token: clientID acts for the user, who is
+// an ordinary employee of DefaultTenantID. Use UserTokenFor for another
+// identity.
 func (i *Issuer) UserToken(audience, clientID, subject string, scopes ...string) string {
 	return i.AccessToken(Token{Subject: subject, ClientID: clientID, Audience: audience, Principal: "user", Scopes: scopes})
+}
+
+// UserTokenFor signs a user-delegated token: clientID acts for u, whose
+// identity (see PlatformAdmin, TenantAdmin, TenantUser) and claim overrides
+// the token carries.
+func (i *Issuer) UserTokenFor(audience, clientID string, u User, scopes ...string) string {
+	return i.AccessToken(Token{
+		Subject: u.Subject, ClientID: clientID, Audience: audience, Principal: "user", Scopes: scopes,
+		AccountType: u.AccountType, Identity: u.Identity, TenantID: u.TenantID, TenantName: u.TenantName, TenantDomain: u.TenantDomain,
+		Claims: u.Claims,
+	})
 }
 
 // Sign signs arbitrary claims with the active key. The header gets alg
@@ -448,6 +495,23 @@ func (i *Issuer) SignIn(u User) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.user, i.authTime, i.sid = &u, i.now(), "sid-"+randomString(8)
+}
+
+// UpdateUser changes what IAM knows about a user without ending any
+// session, as an administrator does when appointing or dismissing a tenant
+// administrator or renaming a tenant: the next refresh and the next UserInfo
+// request of that user (same Subject) see the new data.
+func (i *Issuer) UpdateUser(u User) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.user != nil && i.user.Subject == u.Subject {
+		i.user = &u
+	}
+	for _, rt := range i.refresh {
+		if rt.user.Subject == u.Subject {
+			rt.user = u
+		}
+	}
 }
 
 // SignOut ends the user's session at the issuer: refresh tokens issued

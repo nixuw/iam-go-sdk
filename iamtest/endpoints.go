@@ -426,11 +426,15 @@ func (i *Issuer) issueLogin(w http.ResponseWriter, client *LoginClient, rt *refr
 	now := i.now()
 	scopes := slices.Clone(rt.scopes)
 	slices.Sort(scopes)
-	access := i.signLocked(i.activeKey, map[string]any{"typ": "at+jwt"}, map[string]any{
+	accessClaims := map[string]any{
 		"iss": i.srv.URL, "sub": rt.user.Subject, "aud": i.srv.URL + PathUserInfo, "iat": now.Unix(), "exp": now.Add(i.lifetime).Unix(),
 		"jti": randomString(16), "client_id": client.ID, "scope": strings.Join(scopes, " "), "principal_type": "user",
 		"sid": rt.sid, "auth_time": rt.authTime.Unix(),
-	})
+	}
+	for k, v := range rt.user.identityClaims() {
+		accessClaims[k] = v
+	}
+	access := i.signLocked(i.activeKey, map[string]any{"typ": "at+jwt"}, accessClaims)
 	idClaims := map[string]any{
 		"iss": i.srv.URL, "sub": rt.user.Subject, "aud": client.ID, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
 		"nonce": rt.nonce, "auth_time": rt.authTime.Unix(), "sid": rt.sid, "at_hash": atHash(access),
@@ -443,6 +447,7 @@ func (i *Issuer) issueLogin(w http.ResponseWriter, client *LoginClient, rt *refr
 	for k, v := range profileClaims(rt.user, scopes) {
 		idClaims[k] = v
 	}
+	override(idClaims, rt.user.Claims)
 	idToken := ""
 	if i.idHook != nil {
 		idToken = i.idHook(idClaims, func(header, claims map[string]any) string { return i.signLocked(i.activeKey, header, claims) })
@@ -463,8 +468,11 @@ func (i *Issuer) issueLogin(w http.ResponseWriter, client *LoginClient, rt *refr
 	writeJSON(w, out)
 }
 
+// profileClaims are the claims about the user that the ID token and the
+// UserInfo response share: the identity claims, which do not depend on the
+// scopes, and the profile and email claims, which do.
 func profileClaims(u User, scopes []string) map[string]any {
-	claims := map[string]any{}
+	claims := u.identityClaims()
 	if slices.Contains(scopes, "profile") {
 		claims["name"], claims["preferred_username"] = u.Name, u.Username
 	}
@@ -545,6 +553,7 @@ func (i *Issuer) userinfo(w http.ResponseWriter, r *http.Request) {
 	}
 	out := profileClaims(*i.user, scopes)
 	out["sub"] = i.user.Subject
+	override(out, i.user.Claims)
 	writeJSON(w, out)
 }
 

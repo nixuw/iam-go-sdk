@@ -38,10 +38,13 @@ type idTokenClaims struct {
 	PreferredUsername string          `json:"preferred_username"`
 	Email             string          `json:"email"`
 	EmailVerified     bool            `json:"email_verified"`
+	identityClaims
 }
 
 // verifyIDToken validates an ID token and returns the user it names. Every
-// failed check fails the sign-in with an error matching ErrInvalidToken.
+// failed check fails the sign-in with an error matching ErrInvalidToken;
+// identity claims that are missing or contradictory additionally match
+// ErrInvalidIdentity.
 func (l *Login) verifyIDToken(ctx context.Context, raw string, check idTokenCheck) (*User, error) {
 	p := l.cl.p
 	bad := func(reason string) error { return fmt.Errorf("%w: id token: %s", ErrInvalidToken, reason) }
@@ -111,9 +114,18 @@ func (l *Login) verifyIDToken(ctx context.Context, raw string, check idTokenChec
 			return nil, bad("at_hash does not match the access token")
 		}
 	}
+	// Who this is: account type, identity and tenant must form a combination
+	// IAM issues. An ID token from before these claims existed has none and
+	// gives no identity at all.
+	who, err := c.identityClaims.verify()
+	if err != nil {
+		return nil, fmt.Errorf("id token: %w", err)
+	}
 	user := &User{
 		Issuer: c.Iss, Subject: c.Sub, Name: c.Name, PreferredUsername: c.PreferredUsername,
 		Email: c.Email, EmailVerified: c.EmailVerified, AMR: c.AMR, SessionID: c.SID,
+		AccountType: who.accountType, Identity: who.identity, TenantID: who.tenantID,
+		TenantName: who.tenantName, TenantDomain: who.tenantDomain,
 	}
 	if c.AuthTime != nil {
 		user.AuthTime = unixTime(*c.AuthTime).UTC()

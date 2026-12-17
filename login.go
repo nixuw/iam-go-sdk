@@ -101,11 +101,28 @@ type LoginConfig struct {
 // User is the signed-in user as IAM vouches for it. Issuer and Subject
 // together are the unique, stable key of a user: map local accounts by this
 // pair, never by email or username.
+//
+// AccountType, Identity and TenantID always form a combination that
+// ValidateIdentity accepts: a sign-in whose ID token says otherwise fails.
 type User struct {
 	// Issuer is the IAM issuer.
 	Issuer string `json:"iss"`
 	// Subject is the user ID. It never changes and is never reused.
 	Subject string `json:"sub"`
+	// AccountType is AccountPlatform or AccountTenant.
+	AccountType string `json:"account_type,omitempty"`
+	// Identity is IdentityPlatformAdmin, IdentityTenantAdmin or
+	// IdentityTenantUser. Prefer the methods IsPlatformAdmin, IsTenantAdmin
+	// and IsTenantUser.
+	Identity string `json:"identity,omitempty"`
+	// TenantID is the tenant a tenant account belongs to, always greater
+	// than 1; 0 for a platform account, which belongs to none.
+	TenantID int64 `json:"tenant_id,omitempty"`
+	// TenantName and TenantDomain are the display name and the login domain
+	// of that tenant, for showing next to the user's name. Empty for a
+	// platform account.
+	TenantName   string `json:"tenant_name,omitempty"`
+	TenantDomain string `json:"tenant_domain,omitempty"`
 	// Name and PreferredUsername are present with the profile scope.
 	Name              string `json:"name,omitempty"`
 	PreferredUsername string `json:"preferred_username,omitempty"`
@@ -514,7 +531,8 @@ func (l *Login) refresh(ctx context.Context, refreshToken string) (*LoginResult,
 
 // UserInfo reads the user's current profile with the access token of a
 // sign-in. subject is the user ID of the ID token: a response about another
-// user is refused.
+// user is refused. So is a response whose identity claims are missing or
+// contradictory, with an error matching ErrInvalidIdentity.
 func (l *Login) UserInfo(ctx context.Context, accessToken, subject string) (*User, error) {
 	p := l.cl.p
 	meta, err := p.metadata(ctx)
@@ -536,45 +554,47 @@ func (l *Login) UserInfo(ctx context.Context, accessToken, subject string) (*Use
 	if res.StatusCode != http.StatusOK {
 		return nil, protocolError("userinfo", res, body)
 	}
-	var u User
-	if err := json.Unmarshal(body, &userInfoClaims{User: &u}); err != nil || u.Subject == "" {
-		return nil, &NetworkError{Op: "userinfo", Err: errors.New("the userinfo response is malformed")}
-	}
-	if u.Subject != subject {
-		return nil, fmt.Errorf("%w: the userinfo response is about another user", ErrInvalidToken)
-	}
-	u.Issuer = p.issuer
-	return &u, nil
-}
-
-// userInfoClaims decodes a UserInfo response, which has no iss, auth_time,
-// amr or sid.
-type userInfoClaims struct{ *User }
-
-func (c *userInfoClaims) UnmarshalJSON(data []byte) error {
+	// A UserInfo response has no iss, auth_time, amr or sid.
 	var v struct {
 		Sub               string `json:"sub"`
 		Name              string `json:"name"`
 		PreferredUsername string `json:"preferred_username"`
 		Email             string `json:"email"`
 		EmailVerified     bool   `json:"email_verified"`
+		identityClaims
 	}
-	if err := json.Unmarshal(data, &v); err != nil {
-		return err
+	if err := json.Unmarshal(body, &v); err != nil || v.Sub == "" {
+		return nil, &NetworkError{Op: "userinfo", Err: errors.New("the userinfo response is malformed")}
 	}
-	c.Subject, c.Name, c.PreferredUsername, c.Email, c.EmailVerified = v.Sub, v.Name, v.PreferredUsername, v.Email, v.EmailVerified
-	return nil
+	if v.Sub != subject {
+		return nil, fmt.Errorf("%w: the userinfo response is about another user", ErrInvalidToken)
+	}
+	who, err := v.identityClaims.verify()
+	if err != nil {
+		return nil, fmt.Errorf("userinfo: %w", err)
+	}
+	return &User{
+		Issuer: p.issuer, Subject: v.Sub, Name: v.Name, PreferredUsername: v.PreferredUsername, Email: v.Email, EmailVerified: v.EmailVerified,
+		AccountType: who.accountType, Identity: who.identity, TenantID: who.tenantID, TenantName: who.tenantName, TenantDomain: who.tenantDomain,
+	}, nil
 }
 
 // mergeUserInfo overlays the profile from UserInfo on the identity of the
-// ID token.
+// ID token. The account type and the tenant of an account never change, so
+// a UserInfo response that disagrees with the ID token about them is
+// refused; whether a tenant account is an administrator, and the name and
+// domain of its tenant, are taken from UserInfo, which is more recent.
 func (l *Login) mergeUserInfo(ctx context.Context, user *User, accessToken string) (*User, error) {
 	info, err := l.UserInfo(ctx, accessToken, user.Subject)
 	if err != nil {
 		return nil, err
 	}
+	if info.AccountType != user.AccountType || info.TenantID != user.TenantID {
+		return nil, fmt.Errorf("userinfo: %w", invalidIdentity("the account type or tenant differs from the ID token"))
+	}
 	merged := *user
 	merged.Name, merged.PreferredUsername, merged.Email, merged.EmailVerified = info.Name, info.PreferredUsername, info.Email, info.EmailVerified
+	merged.Identity, merged.TenantName, merged.TenantDomain = info.Identity, info.TenantName, info.TenantDomain
 	return &merged, nil
 }
 

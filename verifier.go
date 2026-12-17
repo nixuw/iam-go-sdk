@@ -118,6 +118,19 @@ type Identity struct {
 	SessionID string
 	// AuthTime is when the user authenticated. User-delegated tokens only.
 	AuthTime time.Time
+
+	// AccountType, Identity, TenantID, TenantName and TenantDomain say who
+	// the user of a user-delegated token is; see the fields of the same name
+	// of User. They always form a combination that ValidateIdentity accepts:
+	// a user-delegated token whose claims say otherwise is refused as
+	// invalid. A system token has none of them, whatever it carries: the
+	// fields are empty and IsPlatformAdmin, IsTenantAdmin and IsTenantUser
+	// are false.
+	AccountType  string
+	Identity     string
+	TenantID     int64
+	TenantName   string
+	TenantDomain string
 }
 
 // HasScope reports whether the token carries the permission code.
@@ -194,7 +207,10 @@ func (v *Verifier) VerifyHeader(ctx context.Context, authorization string, rule 
 // returns the caller's identity. It does not depend on HTTP or gRPC.
 //
 // The checks run in the order of the specification. Checks 1 to 6 decide
-// whether the token is valid here; a failure is ErrInvalidToken (401).
+// whether the token is valid here; a failure is ErrInvalidToken (401). A
+// user-delegated token whose identity claims (account type, identity,
+// tenant) are missing or contradictory is invalid as well; that failure
+// additionally matches ErrInvalidIdentity.
 // Checks 7 and 8 decide whether this valid token may use the endpoint; a
 // failure is ErrInsufficientScope (403). When no signing key is available
 // at all the result is ErrUnavailable (503). All three are reported as
@@ -268,6 +284,21 @@ func (v *Verifier) Verify(ctx context.Context, token string, rule Rule) (*Identi
 	if c.AuthTime != nil {
 		id.AuthTime = unixTime(*c.AuthTime)
 	}
+	// A user-delegated token must say who the user is: account type,
+	// identity and tenant in a combination IAM issues. This is still about
+	// the validity of the token (a token from before these claims existed
+	// has none), so it precedes checks 7 and 8. A system token gets no
+	// identity whatever it carries.
+	if c.PrincipalType == PrincipalUser {
+		who, err := c.identityClaims.verify()
+		if err != nil {
+			be := v.invalid("the identity claims of the user are missing or contradictory")
+			be.identity = true
+			return nil, be
+		}
+		id.AccountType, id.Identity, id.TenantID = who.accountType, who.identity, who.tenantID
+		id.TenantName, id.TenantDomain = who.tenantName, who.tenantDomain
+	}
 	// Optional: ask IAM whether the token was revoked. This is still about
 	// the validity of the token, so it precedes checks 7 and 8.
 	if rule.Introspect {
@@ -331,6 +362,7 @@ type accessClaims struct {
 	PrincipalType string          `json:"principal_type"`
 	SID           string          `json:"sid"`
 	AuthTime      *float64        `json:"auth_time"`
+	identityClaims
 }
 
 func unixTime(seconds float64) time.Time {
