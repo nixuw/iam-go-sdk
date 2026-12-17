@@ -60,7 +60,8 @@ const (
 
 // Issuer is a running fake IAM.
 type Issuer struct {
-	srv *httptest.Server
+	srv       *httptest.Server
+	directory *Directory
 
 	mu         sync.Mutex
 	now        func() time.Time
@@ -241,6 +242,8 @@ func NewIssuer(tb testing.TB) *Issuer {
 	mux.HandleFunc(PathLogout, i.logout)
 	mux.HandleFunc(PathRevoke, i.revoke)
 	mux.HandleFunc(PathIntrospect, i.introspection)
+	i.directory = newDirectory(i)
+	mux.HandleFunc(PathDirectory+"/", i.directory.serve)
 	i.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i.mu.Lock()
 		i.requests[r.URL.Path]++
@@ -262,6 +265,10 @@ func NewIssuer(tb testing.TB) *Issuer {
 		if fault != nil {
 			if fault.RetryAfter > 0 {
 				w.Header().Set("Retry-After", fmt.Sprint(fault.RetryAfter))
+			}
+			if strings.HasPrefix(r.URL.Path, PathDirectory+"/") {
+				directoryError(w, fault.Status, fault.Error, "injected by the test")
+				return
 			}
 			oauthError(w, fault.Status, fault.Error, "injected by the test")
 			return
