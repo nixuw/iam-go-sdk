@@ -13,7 +13,7 @@ import (
 // TestExportedAPIIsDocumented is API-06: every exported identifier of the
 // public packages has a doc comment.
 func TestExportedAPIIsDocumented(t *testing.T) {
-	for _, pkg := range []string{".", "iamhttp", "iamfiber", "iamgrpc", "iamtest"} {
+	for _, pkg := range []string{".", "iamhttp", "iamfiber", "iamgrpc", "iamtest", "iamdir"} {
 		dir := filepath.Join(root(t), pkg)
 		fset := token.NewFileSet()
 		pkgs, err := parser.ParseDir(fset, dir, func(info fs.FileInfo) bool { return !strings.HasSuffix(info.Name(), "_test.go") }, parser.ParseComments)

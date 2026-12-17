@@ -2,6 +2,22 @@
 
 版本号遵循语义化版本。每个版本写明所实现的《Token 验证规范》版本。
 
+## 1.1.0（未发布）
+
+多租户（账号类型、三种身份、租户）。仍实现《Token 验证规范》**1.1**。
+
+不兼容的行为变化（升级前必读）：
+
+- **身份声明必须齐全且自洽**。ID Token、UserInfo、刷新得到的 ID Token、用户主体的 Access Token 都要带 `account_type`、`identity`，租户账号还要带大于 1 的 `tenant_id`；缺字段或组合矛盾一律拒绝，错误同时满足 `iam.ErrInvalidIdentity` 和 `iam.ErrInvalidToken`。IAM 升级前签发的旧 Token 因此全部失效，不会被当成平台管理员。系统 Token 不带这些声明，照常通过，身份字段恒为空。
+- **旧会话作废**。内置会话里没有合法身份的记录（旧版本存下的）当作没有会话，用户需要重新登录。
+- **`iamtest` 的默认身份**。`iamtest.User` 和用户主体的 `iamtest.Token` 不指定身份时，签出的是默认租户（`iamtest.DefaultTenantID`，1001）的**普通员工**（`TENANT` / `TENANT_USER`），不是管理员。原来默认把测试用户当管理员的测试要改用 `iamtest.PlatformAdmin`、`iamtest.TenantAdmin`；要签旧格式或矛盾的 Token 用 `iamtest.LegacyUser`、`iamtest.WithoutIdentity()` 或 `Claims` 覆盖。
+
+新增：
+
+- **根包**：账号类型 / 身份 / 请求头 / 运行模式常量；`User`、`Identity` 的 `AccountType`、`Identity`、`TenantID`、`TenantName`、`TenantDomain` 和 `IsPlatformAdmin` / `IsTenantAdmin` / `IsTenantUser`；`ValidateIdentity`、`ParseTenantID`、`FormatTenantID`；业务租户解析 `ResolveBusinessTenant`、`TenantScope`；代用户执行的操作者上下文 `Operator`、`OperatorFromHeaders`。
+- **`iamdir`**：IAM 目录接口客户端、目录同步器（增量 + 每日全量对账）、部门树算法。
+- **`iamtest`**：三种身份的构造函数、`UserTokenFor`、`UpdateUser`。
+
 ## 1.0.0（未发布）
 
 实现《Token 验证规范》**1.1**。

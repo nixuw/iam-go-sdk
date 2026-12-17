@@ -65,6 +65,7 @@ func TestPackageDependencies(t *testing.T) {
 		".":          append(append([]string{}, webFrameworks...), grpcModules...),
 		"./iamhttp":  append(append([]string{}, webFrameworks...), grpcModules...),
 		"./iamtest":  append(append([]string{}, webFrameworks...), grpcModules...),
+		"./iamdir":   append(append([]string{}, webFrameworks...), grpcModules...),
 		"./iamfiber": grpcModules,
 		"./iamgrpc":  webFrameworks,
 	} {
@@ -74,13 +75,16 @@ func TestPackageDependencies(t *testing.T) {
 			}
 		}
 	}
-	// The core needs exactly one third-party module: go-jose.
-	for _, dep := range deps(".") {
-		first, _, _ := strings.Cut(dep, "/")
-		if !strings.Contains(first, ".") || strings.HasPrefix(dep, module) || strings.HasPrefix(dep, "github.com/go-jose/go-jose/v4") {
-			continue // standard library, this module, go-jose
+	// The core needs exactly one third-party module: go-jose. So does the
+	// directory package, which adds nothing to it.
+	for _, pkg := range []string{".", "./iamdir"} {
+		for _, dep := range deps(pkg) {
+			first, _, _ := strings.Cut(dep, "/")
+			if !strings.Contains(first, ".") || strings.HasPrefix(dep, module) || strings.HasPrefix(dep, "github.com/go-jose/go-jose/v4") {
+				continue // standard library, this module, go-jose
+			}
+			t.Errorf("package %s has an unexpected third-party dependency: %s", pkg, dep)
 		}
-		t.Errorf("the core has an unexpected third-party dependency: %s", dep)
 	}
 }
 
