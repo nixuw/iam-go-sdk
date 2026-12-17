@@ -81,6 +81,10 @@ type Syncer struct {
 	mu sync.Mutex // one round at a time
 	// retryFullAt holds back the next full reconciliation after one failed.
 	retryFullAt time.Time
+	// applied remembers, per row, the updated_at that the mirror already
+	// has, for the rows inside the overlap that every incremental round
+	// reads again: they are not written a second time.
+	applied applied
 
 	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
@@ -119,7 +123,9 @@ func NewSyncer(c *Client, s Store, o SyncOptions) *Syncer {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Syncer{client: c, store: s, opts: o, log: log, now: time.Now, sleep: sleepContext}
+	syncer := &Syncer{client: c, store: s, opts: o, log: log, now: time.Now, sleep: sleepContext}
+	syncer.applied.reset()
+	return syncer
 }
 
 // Interval returns the time between rounds after NewSyncer moved it into
@@ -277,17 +283,21 @@ func (s *Syncer) syncChanges(ctx context.Context, st *State, res *SyncResult) er
 	if err != nil {
 		return err
 	}
+	have := func(d Department) bool { return known(s.applied.depts, d.ID, d.UpdatedAt) }
+	live, gone = slices.DeleteFunc(live, have), slices.DeleteFunc(gone, have)
 	if err := s.saveDepartments(ctx, live, res); err != nil {
 		return err
 	}
-	if err := s.deleteDepartments(ctx, gone, res); err != nil {
+	if err := s.deleteDepartments(ctx, departmentIDs(gone), res); err != nil {
 		return err
+	}
+	for _, d := range append(live, gone...) {
+		s.applied.depts[d.ID] = d.UpdatedAt
 	}
 
 	userMark := st.UsersSince
 	err = s.client.Users(ctx, UserQuery{UpdatedSince: since(st.UsersSince), IncludeDeleted: true}, func(page []User) error {
-		var live []User
-		var gone []string
+		var live, gone []User
 		for i := range page {
 			u := page[i]
 			if u.ID == "" {
@@ -295,29 +305,49 @@ func (s *Syncer) syncChanges(ctx context.Context, st *State, res *SyncResult) er
 			}
 			userMark = later(userMark, u.UpdatedAt)
 			if u.Deleted() {
-				gone = append(gone, u.ID)
+				if !known(s.applied.users, u.ID, u.UpdatedAt) {
+					gone = append(gone, u)
+				}
 				continue
 			}
 			if err := checkUser(&u); err != nil {
 				return err
 			}
-			live = append(live, u)
+			if !known(s.applied.users, u.ID, u.UpdatedAt) {
+				live = append(live, u)
+			}
 		}
 		if err := s.saveUsers(ctx, live, res); err != nil {
 			return err
 		}
-		return s.deleteUsers(ctx, gone, res)
+		for i := range live {
+			s.applied.users[live[i].ID] = live[i].UpdatedAt
+		}
+		ids := make([]string, 0, len(gone))
+		for i := range gone {
+			ids = append(ids, gone[i].ID)
+		}
+		if err := s.deleteUsers(ctx, ids, res); err != nil {
+			return err
+		}
+		for i := range gone {
+			s.applied.users[gone[i].ID] = gone[i].UpdatedAt
+		}
+		return nil
 	})
 	if err != nil {
 		return wrapListing("accounts", err)
 	}
 	st.DepartmentsSince = later(st.DepartmentsSince, mark)
 	st.UsersSince = userMark
+	s.applied.prune(st)
 	return nil
 }
 
 // syncFull is a full reconciliation of tenants, departments and accounts.
 func (s *Syncer) syncFull(ctx context.Context, st *State, res *SyncResult, force bool) error {
+	// A reconciliation may delete; what was applied before counts no more.
+	s.applied.reset()
 	// What the mirror has now. Rows that appear later (EnsureUser during
 	// the round) are not in these lists and so are never deleted by it.
 	haveDepts, err := s.store.DepartmentIDs(ctx)
@@ -406,6 +436,18 @@ func (s *Syncer) syncFull(ctx context.Context, st *State, res *SyncResult, force
 	}
 	st.DepartmentsSince = later(st.DepartmentsSince, deptMark)
 	st.UsersSince = later(st.UsersSince, userMark)
+	// The next incremental round reads the overlap again; the mirror has
+	// these rows already.
+	for i := range tenants {
+		s.applied.tenants[tenants[i].ID] = tenants[i].UpdatedAt
+	}
+	for i := range liveDepts {
+		s.applied.depts[liveDepts[i].ID] = liveDepts[i].UpdatedAt
+	}
+	for i := range users {
+		s.applied.users[users[i].ID] = users[i].UpdatedAt
+	}
+	s.applied.prune(st)
 	return nil
 }
 
@@ -468,6 +510,7 @@ func (s *Syncer) syncAdmins(ctx context.Context, st *State, res *SyncResult, for
 // or all of them with reconciliation.
 func (s *Syncer) pullTenants(ctx context.Context, st *State, res *SyncResult, full, force bool) error {
 	if full {
+		s.applied.reset()
 		tenants, have, err := s.readTenants(ctx, force)
 		if err != nil {
 			return err
@@ -480,7 +523,9 @@ func (s *Syncer) pullTenants(ctx context.Context, st *State, res *SyncResult, fu
 		}
 		for i := range tenants {
 			st.TenantsSince = later(st.TenantsSince, tenants[i].UpdatedAt)
+			s.applied.tenants[tenants[i].ID] = tenants[i].UpdatedAt
 		}
+		s.applied.prune(st)
 		return nil
 	}
 	tenants, err := s.client.Tenants(ctx, since(st.TenantsSince))
@@ -490,12 +535,19 @@ func (s *Syncer) pullTenants(ctx context.Context, st *State, res *SyncResult, fu
 	if tenants, err = checkTenants(tenants); err != nil {
 		return err
 	}
+	mark := st.TenantsSince
+	for i := range tenants {
+		mark = later(mark, tenants[i].UpdatedAt)
+	}
+	tenants = slices.DeleteFunc(tenants, func(t Tenant) bool { return known(s.applied.tenants, t.ID, t.UpdatedAt) })
 	if err := s.saveTenants(ctx, tenants, res); err != nil {
 		return err
 	}
 	for i := range tenants {
-		st.TenantsSince = later(st.TenantsSince, tenants[i].UpdatedAt)
+		s.applied.tenants[tenants[i].ID] = tenants[i].UpdatedAt
 	}
+	st.TenantsSince = mark
+	s.applied.prune(st)
 	return nil
 }
 
@@ -730,7 +782,7 @@ func checkTenants(tenants []Tenant) ([]Tenant, error) {
 // splitDepartments separates tombstones from departments, checks the
 // departments and orders them so that parents come before their children.
 // mark is the latest change among all of them.
-func splitDepartments(depts []Department) (live []Department, gone []int64, mark time.Time, err error) {
+func splitDepartments(depts []Department) (live, gone []Department, mark time.Time, err error) {
 	index := map[int64]int{}
 	for _, d := range depts {
 		if d.ID <= 0 {
@@ -738,7 +790,7 @@ func splitDepartments(depts []Department) (live []Department, gone []int64, mark
 		}
 		mark = later(mark, d.UpdatedAt)
 		if d.Deleted() {
-			gone = append(gone, d.ID)
+			gone = append(gone, d)
 			continue
 		}
 		if err := checkDepartment(&d); err != nil {
@@ -760,7 +812,7 @@ func splitDepartments(depts []Department) (live []Department, gone []int64, mark
 			last[d.ID] = d.Deleted()
 		}
 		live = slices.DeleteFunc(live, func(d Department) bool { return last[d.ID] })
-		gone = slices.DeleteFunc(gone, func(id int64) bool { return !last[id] })
+		gone = slices.DeleteFunc(gone, func(d Department) bool { return !last[d.ID] })
 	}
 	slices.SortStableFunc(live, func(a, b Department) int { return len(PathIDs(a.Path)) - len(PathIDs(b.Path)) })
 	return live, gone, mark, nil
@@ -795,6 +847,54 @@ func checkUser(u *User) error {
 
 func stripContact(u *User) {
 	u.Email, u.EmailVerified, u.Mobile, u.HasContact = "", false, "", false
+}
+
+func departmentIDs(depts []Department) []int64 {
+	ids := make([]int64, 0, len(depts))
+	for i := range depts {
+		ids = append(ids, depts[i].ID)
+	}
+	return ids
+}
+
+// applied is the memory of what the mirror already has: per row the
+// updated_at that was written last. It only ever holds the rows inside the
+// overlap behind the watermarks, and it is forgotten when the process ends,
+// which costs one repeated write of those rows.
+type applied struct {
+	tenants map[int64]time.Time
+	depts   map[int64]time.Time
+	users   map[string]time.Time
+}
+
+func (a *applied) reset() {
+	a.tenants, a.depts, a.users = map[int64]time.Time{}, map[int64]time.Time{}, map[string]time.Time{}
+}
+
+// known reports whether the row with this ID was applied in exactly this
+// state.
+func known[K comparable](m map[K]time.Time, id K, at time.Time) bool {
+	old, ok := m[id]
+	return ok && !at.IsZero() && old.Equal(at)
+}
+
+// prune forgets the rows that no incremental round will read again.
+func (a *applied) prune(st *State) {
+	for id, at := range a.tenants {
+		if at.Before(since(st.TenantsSince)) {
+			delete(a.tenants, id)
+		}
+	}
+	for id, at := range a.depts {
+		if at.Before(since(st.DepartmentsSince)) {
+			delete(a.depts, id)
+		}
+	}
+	for id, at := range a.users {
+		if at.Before(since(st.UsersSince)) {
+			delete(a.users, id)
+		}
+	}
 }
 
 // since is the lower bound of an incremental pull for a watermark.
