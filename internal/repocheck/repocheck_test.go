@@ -86,6 +86,24 @@ func TestPackageDependencies(t *testing.T) {
 			t.Errorf("package %s has an unexpected third-party dependency: %s", pkg, dep)
 		}
 	}
+	// The migration package is the standard library and nothing else: no
+	// database driver, and not even the rest of the SDK.
+	for _, dep := range deps("./tenantmig") {
+		if first, _, _ := strings.Cut(dep, "/"); strings.Contains(first, ".") && dep != module+"/tenantmig" {
+			t.Errorf("package tenantmig depends on %s", dep)
+		}
+	}
+	// No database driver in the module at all: the tests that need one live
+	// in a module of their own (tenantmig/mysqltest).
+	gomod, err := os.ReadFile(filepath.Join(root(t), "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, driver := range []string{"go-sql-driver", "jackc/pgx", "lib/pq", "mattn/go-sqlite3", "gorm.io"} {
+		if bytes.Contains(gomod, []byte(driver)) {
+			t.Errorf("go.mod requires a database driver (%s)", driver)
+		}
+	}
 }
 
 // TestFreshModule is AC-01: a brand-new Go module uses the SDK. With only the
