@@ -52,6 +52,21 @@ const (
 	RunModeTest = "test"
 )
 
+// The error codes that every system answers with, together with HTTP 409,
+// when the business tenant of a browser request cannot be used. The format
+// of the response body is each system's own; the codes are the same
+// everywhere so that the pages can react the same way.
+const (
+	// CodeTenantContextMismatch answers ErrTenantMismatch, and a platform
+	// administrator naming a tenant that does not exist or is disabled:
+	// the enterprise the page shows is not one this sign-in can work in,
+	// and the page should be reloaded.
+	CodeTenantContextMismatch = "TENANT_CONTEXT_MISMATCH"
+	// CodeTenantRequired answers ErrTenantRequired: the operation needs an
+	// enterprise, and the platform administrator has not entered one.
+	CodeTenantRequired = "TENANT_REQUIRED"
+)
+
 // ValidateIdentity checks that an account type, an identity and a tenant ID
 // form one of the combinations IAM issues:
 //
