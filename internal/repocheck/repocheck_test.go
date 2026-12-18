@@ -283,7 +283,7 @@ func TestNoSensitiveContent(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if rel == "go.sum" || bytes.IndexByte(content, 0) >= 0 {
+		if filepath.Base(rel) == "go.sum" || bytes.IndexByte(content, 0) >= 0 {
 			return nil // checksums; binary files
 		}
 		for _, f := range findings(string(content)) {
@@ -296,7 +296,7 @@ func TestNoSensitiveContent(t *testing.T) {
 	}
 	// The commit history, once there is one.
 	if _, err := os.Stat(filepath.Join(repo, ".git")); err == nil {
-		history := run(t, repo, nil, "git", "log", "--all", "-p", "--no-color", "--", ".", ":(exclude)go.sum")
+		history := run(t, repo, nil, "git", "log", "--all", "-p", "--no-color", "--", ".", ":(exclude)go.sum", ":(exclude,glob)**/go.sum")
 		for _, f := range findings(history) {
 			t.Errorf("commit history: %s", f)
 		}
