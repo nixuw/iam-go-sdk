@@ -177,3 +177,85 @@ Cache-Control: no-store
 IAM 签发的是短期的、可以离线验证的 Token。授权被修改或撤销、凭证被停用、用户被禁用，都只影响之后的 Token 申请；已经签发的 Token 在到期前仍然有效。只有调用方主动撤销的 Token，可以通过内省看到。
 
 被调用方需要立即阻断某个调用方时，在自己的应用里按 `client_id` 拒绝（SDK 的 `VerifierConfig.Authorize`）。
+
+## 7. 用户的身份声明
+
+IAM 里有两类账号、三种身份：
+
+| `account_type` | `identity` | `tenant_id` |
+| --- | --- | --- |
+| `PLATFORM` | `PLATFORM_ADMIN` | 没有 |
+| `TENANT` | `TENANT_ADMIN` 或 `TENANT_USER` | 必有，大于 1 |
+
+ID Token、UserInfo 和用户主体的 Access Token（`principal_type` 为 `user`）固定带这些声明，不受 `scope` 控制：
+
+```json
+{
+  "sub": "<账号 ID，全局稳定>",
+  "account_type": "TENANT",
+  "identity": "TENANT_USER",
+  "tenant_id": 1001,
+  "tenant_name": "Example",
+  "tenant_domain": "example.test"
+}
+```
+
+- `tenant_id` 是 JSON 数字。IAM 从 1001 起分配，0 和 1 永不分配。
+- `tenant_id`、`tenant_name`、`tenant_domain` 只有租户账号带；平台账号这三项都不出现。
+- 系统 Token（`principal_type` 为 `service`）不带这些声明，也不因任何原因获得平台管理员权限。
+
+SDK 在四个地方做同一套校验，任何一条不满足就拒绝，不降级也不提升：登录回调的 ID Token、UserInfo、刷新得到的 ID Token、被调用方收到的用户主体 Access Token。
+
+| 情况 | 结果 |
+| --- | --- |
+| `account_type` 缺失，或不是 `PLATFORM`、`TENANT` 之一 | 拒绝 |
+| `identity` 缺失，或与 `account_type` 不匹配 | 拒绝 |
+| 租户账号没有 `tenant_id`，或 `tenant_id` 不是大于 1 的整数 | 拒绝 |
+| 平台账号带了 `tenant_id`、`tenant_name` 或 `tenant_domain` | 拒绝 |
+| UserInfo 的账号类型或租户与 ID Token 不一致 | 拒绝 |
+| 刷新后账号类型或租户与会话里的不一致 | 结束会话，重新登录 |
+
+被调用方按第 4 节的顺序做完前六项之后做这项校验，不通过时回 401 `invalid_token`。错误同时满足 `iam.ErrInvalidIdentity` 和 `iam.ErrInvalidToken`。
+
+身份是签发那一刻的值：IAM 里撤销管理员、停用账号之后，已签发的 Token 在到期前仍带着旧身份（见第 6 节）。租户账号当前是否有效、是不是租户管理员，业务系统以自己的目录镜像为准（第 8 节）。
+
+### 业务租户与操作者上下文
+
+这两项不在 Token 里，由请求头携带，SDK 只定义名字、格式和校验规则：
+
+| 请求头（gRPC metadata 用小写） | 谁发 | 值 |
+| --- | --- | --- |
+| `X-Business-Tenant-Id` | 页面发给本系统的后端；服务之间 | 十进制的租户 ID，不带前导零和空格。平台管理员没有进入企业时不带 |
+| `X-Acting-User` | 服务之间，代用户执行时 | 用户的账号 ID |
+| `X-Acting-Account-Type` | 同上 | `PLATFORM` 或 `TENANT` |
+| `X-Run-Mode` | 同上 | `formal` 或 `test`；不带按 `formal` |
+
+- 页面带的业务租户由后端用登录身份核对（`iam.ResolveBusinessTenant`）：租户账号只能是本人的企业；平台账号可以是任一企业或不带。对不上时回 409，错误码 `TENANT_CONTEXT_MISMATCH`；需要企业而没有时回 409，错误码 `TENANT_REQUIRED`。
+- 服务之间的操作者上下文（`iam.Operator`）必须四项齐全，同一个头不能出现两次；平台账号加 `formal` 一律拒绝。这些头由调用方自己填写，接收方必须先验证调用方的系统 Token 和代用户的权限码，再用自己的目录镜像核对操作者和租户。
+
+## 8. 目录接口
+
+IAM 在 `<issuer>/api/directory/v1` 提供企业目录，供业务系统同步成本地只读镜像。调用方用系统 Token（受众是目录服务的资源标识），`iamdir` 封装了全部调用。
+
+| 方法 | 路径 | 查询参数 | 权限码 |
+| --- | --- | --- | --- |
+| GET | `/tenants` | `updated_since`、`cursor`、`limit` | `directory.tenants.read` |
+| GET | `/departments` | `tenant_id`、`updated_since`、`status`、`include_deleted`、`cursor`、`limit` | `directory.departments.read` |
+| GET | `/users` | `tenant_id`、`updated_since`、`admins_only`、`status`、`department_id`、`include_deleted`、`cursor`、`limit` | `directory.users.read` |
+| GET | `/users/{id}` | 无 | `directory.users.read` |
+
+账号的 `email`、`email_verified`、`mobile` 只在 Token 另有 `directory.users.contact` 时返回。企业目录不包含平台账号：`/users/{id}` 对平台账号和不存在的账号都回 404。
+
+SDK 依赖的行为：
+
+| 行为 | SDK 怎样用 |
+| --- | --- |
+| 响应是 `{"data": [...], "page": {"limit", "next_cursor", "total"}, "request_id"}`；错误是 `{"error": {"code", "message"}, "request_id"}` | `next_cursor` 不为空就继续翻页；错误放进 `*iamdir.APIError` |
+| 按 `updated_at` 升序、同一时刻按 `id` 升序返回，游标是不透明的字符串 | 翻页期间有新变化也不漏行 |
+| 时间是 RFC 3339、UTC、微秒精度；`updated_since` 包含等于它的行 | 作为增量同步的水位；SDK 每次回退 5 秒重读 |
+| 账号的部门、管理员标记、状态变化都会推进账号的 `updated_at`；部门改名、移动、换负责人、停用推进部门的 `updated_at`，移动时全部下级部门一起推进；企业改名、改登录域、停启用推进企业的 `updated_at` | 增量同步能看到所有影响授权的变化 |
+| 删除用墓碑表示：`include_deleted=true` 时返回带 `deleted_at` 的行；`/users/{id}` 对已删除的账号返回墓碑 | 增量同步据此标记删除；全量对账用来发现没有留下墓碑的删除 |
+| 部门的 `path` 是从根到本部门的 ID 链，首尾都有 `/`；根部门的 `parent_id` 是 `null` | `iamdir` 的部门树函数；同步时校验 `path` 与 `parent_id` 一致 |
+| `limit` 超过服务端上限时回 400 `INVALID_PARAMETER`；限流时回 429 | 默认不带 `limit`，用服务端的默认值；429 按 `Retry-After` 重试，最多三次 |
+
+有效员工的定义：所属企业的状态是 `active`，账号没有被删除，`status` 是 `active` 或 `locked`（`locked` 是登录失败过多的临时锁定，不撤销已有的授权）。`disabled`、`resigned` 不是有效员工。

@@ -7,6 +7,9 @@ Go 业务工程接入 IAM 的 SDK。它把每个工程都要重复实现的协�
 | 用户登录 | `iam.NewLogin` | 授权码 + PKCE、`state` / `nonce`、回调校验、ID Token 校验、本地会话、刷新、登出 |
 | 调用方 | `iam.NewCaller` | 用服务凭证取系统 Token、缓存、到期前续取、失败退避、出站请求自动带 Token |
 | 被调用方 | `iam.NewVerifier` | 按《Token 验证规范》离线验证 Token、按接口检查权限和主体类型、RFC 6750 错误响应 |
+| 多租户身份 | `iam.User`、`iam.Identity`、`iam.ResolveBusinessTenant`、`iam.Operator` | 校验 IAM 签发的账号类型、身份、租户；解析业务租户；服务代用户执行时的操作者上下文 |
+| 目录同步 | `iamdir.NewSyncer` | 把 IAM 的企业、部门、账号同步成本地只读镜像；部门树的统一算法 |
+| 存量数据迁入租户 | `tenantmig.Command` | 盘点、改写、核对三步，各工程包成自己的 `tenant-migrate` 命令 |
 
 - 模块路径：`github.com/nixuw/iam-go-sdk`
 - Go 版本：1.26.11 或更高
@@ -21,7 +24,9 @@ Go 业务工程接入 IAM 的 SDK。它把每个工程都要重复实现的协�
 | `iamfiber` | Fiber v2 的处理器和中间件 | Fiber v2 |
 | `iamhttp` | net/http 的处理器和中间件，适用于 ServeMux、chi 等 | 无 |
 | `iamgrpc` | gRPC 的服务端拦截器和调用凭证 | grpc |
-| `iamtest` | 单元测试用的本地假 Issuer | 无 |
+| `iamdir` | IAM 目录接口的客户端、目录同步器、部门树算法 | 无 |
+| `tenantmig` | 存量数据迁入租户（MySQL，只用 `database/sql`） | 无，驱动由业务工程自带 |
+| `iamtest` | 单元测试用的本地假 Issuer 和假目录接口 | 无 |
 
 核心不依赖任何 Web 框架和 gRPC。业务工程只引入自己用到的适配：只引用 `iam` 时，工程的 `go.mod` 和 `go.sum` 里不会出现 Fiber 和 gRPC；引用 `iamfiber` 不会带进 gRPC，反之亦然。（`go mod graph` 会列出本模块 `go.mod` 的全部依赖边，这是模块级的声明，不会被下载和编译。）
 
@@ -222,6 +227,86 @@ result, err := login.Exchange(ctx, &pending, r.URL.Query())
 // result.User 是登录用户；result.Tokens 里的 IDToken 留给登出，RefreshToken 用 login.Refresh 刷新
 ```
 
+## 多租户
+
+IAM 里有两种账号、三种身份。SDK 在登录、刷新和验 Token 时统一校验，业务工程拿到的身份一定是自洽的。
+
+| 账号类型（`AccountType`） | 身份（`Identity`） | 租户（`TenantID`） |
+| --- | --- | --- |
+| `iam.AccountPlatform` | `iam.IdentityPlatformAdmin` | 没有，恒为 0 |
+| `iam.AccountTenant` | `iam.IdentityTenantAdmin` 或 `iam.IdentityTenantUser` | 所属企业，大于 1（IAM 从 1001 起分配，0 和 1 永不分配） |
+
+### 登录后取身份
+
+```go
+u := iamfiber.User(c) // *iam.User；net/http 用 iamhttp.User(r)
+u.AccountType         // "PLATFORM" 或 "TENANT"
+u.Identity            // "PLATFORM_ADMIN"、"TENANT_ADMIN"、"TENANT_USER"
+u.TenantID            // 所属企业；平台账号为 0
+u.TenantName, u.TenantDomain
+u.IsPlatformAdmin()   // 另有 IsTenantAdmin()、IsTenantUser()
+```
+
+被调用方验用户委托 Token 得到的 `*iam.Identity` 有同样的字段和方法。系统 Token 不带身份：字段恒为空，三个判断恒为 `false`，服务账号不会因此获得管理员权限。
+
+- ID Token、UserInfo、刷新得到的 ID Token、用户主体的 Access Token，只要身份声明缺字段或组合矛盾（平台账号带租户、租户账号没有租户、租户 ID 是 0 或 1、身份与账号类型对不上……）就拒绝，错误同时满足 `iam.ErrInvalidIdentity` 和 `iam.ErrInvalidToken`。IAM 升级前签发的旧 Token 没有这些声明，一律失效，不会被当成平台管理员。
+- 内置会话里没有合法身份的记录（旧版本存下的）当作没有会话，用户重新登录。
+- 会话刷新时，身份、企业名称、登录域随 IAM 更新；账号类型或租户变了则结束会话。
+- 租户账号"当前是否有效、是不是租户管理员"以目录镜像为准，见下面的"目录同步"。
+
+### 解析业务租户
+
+页面每个请求带 `X-Business-Tenant-Id`：租户账号带本人的企业；平台管理员带当前选中的企业，没进入企业时不带。
+
+```go
+app.Use(auth.Require(), iamfiber.ResolveTenant()) // net/http：iamhttp.ResolveTenant()
+
+scope, _ := iamfiber.TenantScope(c)
+if scope.All {
+	// 平台管理员没有进入企业："全部企业"
+}
+tenantID, err := scope.Require() // 需要企业的操作；"全部企业"时是 iam.ErrTenantRequired
+```
+
+- 租户账号：请求头为空或等于本人企业 → 本人企业；其他值 → `iam.ErrTenantMismatch`。
+- 平台账号：请求头为空 → `scope.All`；合法的租户 ID → 该企业（是否存在、是否启用由业务工程用本地的企业清单核对）；不合法 → `iam.ErrTenantMismatch`。
+- 中间件对解析不了的请求默认回 409 和错误码 `iam.CodeTenantContextMismatch`（`TENANT_CONTEXT_MISMATCH`）；需要企业而没有时，业务工程回 409 和 `iam.CodeTenantRequired`（`TENANT_REQUIRED`）。响应体的格式用 `WithErrorHandler` 换成工程自己的。
+- 不用中间件时直接调 `iam.ResolveBusinessTenant(accountType, homeTenantID, requested)`，或 `u.BusinessTenant(requested)`。
+- 租户 ID 在请求头、metadata 和字符串列里一律是不带前导零和空格的十进制：`iam.FormatTenantID`、`iam.ParseTenantID`（只接受大于 1 的十进制）。
+
+### 服务代用户执行：操作者上下文
+
+服务之间仍然是"系统 Token + 代用户的权限码 + 操作者上下文"。操作者上下文说明代谁、是什么账号、在哪家企业、正式还是测试：
+
+```go
+// 调用方
+op := iam.Operator{Subject: u.Subject, AccountType: u.AccountType, TenantID: tenantID, Mode: iam.RunModeFormal}
+op.SetHeaders(req.Header)            // X-Acting-User、X-Acting-Account-Type、X-Business-Tenant-Id、X-Run-Mode
+ctx = iamgrpc.WithOperator(ctx, op)  // gRPC：同名的小写 metadata
+
+// 接收方
+op, err := iamhttp.Operator(r)       // Fiber：iamfiber.Operator(c)；gRPC：iamgrpc.Operator(ctx)
+```
+
+`Operator.Validate` 和三个读取函数只做格式校验：账号 ID 不为空、账号类型合法、租户大于 1、模式是 `formal` 或 `test`（缺省按 `formal`）、同一个头不能出现两次；**平台账号 + 正式运行一律拒绝**。不合格返回 `iam.ErrInvalidOperator`。接收方还必须自己核对：调用方持有代用户的权限码、操作者是该企业在本地目录镜像里的有效员工、租户与目标资源一致、测试模式来自受信任的入口。
+
+### 目录同步
+
+```go
+client, err := iamdir.NewClient(iamdir.ClientConfig{Caller: caller, BaseURL: issuer, Resource: "urn:iam:app:directory"})
+syncer := iamdir.NewSyncer(client, store, iamdir.SyncOptions{Logger: logger}) // store 是工程自己实现的 iamdir.Store
+go syncer.Run(ctx)
+
+// 登录或受托调用遇到镜像里没有的账号
+user, err := syncer.EnsureUser(ctx, sub) // 不存在、已删除、平台账号：iamdir.ErrNotFound
+```
+
+1 至 5 分钟一次增量，每天一次全量对账；一轮没有完整成功就不做任何删除；目录骤减时放弃本轮。"某人是否命中某部门（含下级）"全平台只用 `iamdir.AncestorsOf` 这一套算法。`Store` 怎样实现、只同步管理员的模式、需要的权限码，见 [docs/directory.md](docs/directory.md)。
+
+### 存量数据迁入租户
+
+各工程用 `tenantmig.Command` 包出一致的 `tenant-migrate` 命令：没有租户 ID 时在连库之前就失败；只改写明确指定的旧值；盘点、改写、核对三步各留记录；可以重复执行。见 [docs/tenant-migration.md](docs/tenant-migration.md)。
+
 ## 配置项
 
 每个场景只要求它需要的配置项。缺项或不合法时，创建实例立即返回 `*iam.ConfigError`，`Field` 是配置项的名字。
@@ -310,6 +395,16 @@ v1 不提供：用户委托 Token 的获取（授权请求带 `resource`）；SP
 | 需要重新登录 | `errors.Is(err, iam.ErrLoginRequired)` | 没有有效会话，或刷新返回 `invalid_grant` |
 | 明文连接 | `errors.Is(err, iam.ErrInsecureTransport)` | 出站客户端拒绝在明文连接上发送 Token |
 | 目标不符 | `errors.Is(err, iam.ErrTargetMismatch)` | 请求地址不在 `Target.BaseURL` 之内 |
+| 身份声明不合格 | `errors.Is(err, iam.ErrInvalidIdentity)` | 账号类型、身份、租户缺失或矛盾；同时满足 `iam.ErrInvalidToken`（被调用方回 401） |
+| 业务租户对不上 | `errors.Is(err, iam.ErrTenantMismatch)` | 请求带的企业不是这次登录能进的企业；回 409 `TENANT_CONTEXT_MISMATCH` |
+| 需要企业 | `errors.Is(err, iam.ErrTenantRequired)` | 平台管理员在"全部企业"下做需要企业的操作；回 409 `TENANT_REQUIRED` |
+| 租户 ID 不合法 | `errors.Is(err, iam.ErrInvalidTenantID)` | `iam.ParseTenantID`：不是大于 1 的十进制 |
+| 操作者上下文不合格 | `errors.Is(err, iam.ErrInvalidOperator)` | 缺字段、重复、平台账号 + 正式运行 |
+| 目录里没有 | `errors.Is(err, iamdir.ErrNotFound)` | 账号不存在、已删除，或是平台账号 |
+| 目录接口拒绝 | `*iamdir.APIError` | `Status`、`Code`（如 `INVALID_PARAMETER`、`RATE_LIMITED`）、`RequestID` |
+| 目录骤减 | `errors.Is(err, iamdir.ErrUnsafeSync)` | 本轮同步放弃，镜像没有改动 |
+| 迁移缺租户 ID | `errors.Is(err, tenantmig.ErrTenantIDRequired)` | 没有执行任何语句 |
+| 迁移核对不通过 | `errors.Is(err, tenantmig.ErrVerifyFailed)` | 记录里列出了原因 |
 
 Token 端点的错误码（`OAuthError.Code`）与处理：
 
@@ -328,6 +423,8 @@ Token 端点的错误码（`OAuthError.Code`）与处理：
 - 放宽安全默认值的三个开关（`AllowInsecureIssuer`、`AllowInsecureCookie`、`AllowInsecureTransport`）只用于联调和本机开发。
 - 用 `Issuer` + `Subject` 作为用户的唯一键，不要用邮箱或用户名。
 - ID Token 和登录得到的 Access Token 不能用来调用业务 API；被调用方会拒绝它们。
+- 是不是平台管理员只看 SDK 校验过的身份（`IsPlatformAdmin()`），不按用户名、邮箱、本地配置判断；服务账号、设备凭证不会是管理员。
+- `X-Business-Tenant-Id` 和操作者的几个请求头是调用方自己写的，SDK 只校验格式。按 ID 操作资源时，资源所属的企业必须等于本次的业务租户，否则按不存在处理。
 - 被调用方通过校验之后，仍然要做自己的租户、数据范围和业务规则检查；访问日志里记录 `ClientID`、`Subject`、`PrincipalType` 和 `TokenID`，不要记录 Token。
 - 收到的 Token 不转发给下游。
 - 本地会话的有效期不要超过平台的 SSO 会话。
@@ -352,17 +449,39 @@ func TestOrdersAPI(t *testing.T) {
 }
 ```
 
+测试用户的身份：`iamtest.User` 和 `iss.UserToken` 不指定身份时，签出的是默认企业（`iamtest.DefaultTenantID`，1001）的**普通员工**。要管理员用 `iamtest.PlatformAdmin(sub)`、`iamtest.TenantAdmin(sub, tenantID)`，要别的企业的员工用 `iamtest.TenantUser(sub, tenantID)`；它们返回 `iamtest.User`，交给 `iss.SignIn` 登录，或交给 `iss.UserTokenFor(audience, clientID, user, scopes...)` 签用户委托 Token。要签 SDK 应当拒绝的 Token：`iamtest.LegacyUser(sub)`（没有任何身份声明），或者直接写矛盾的字段、用 `Claims` 覆盖（值为 `nil` 表示去掉该声明，`iamtest.WithoutIdentity()` 去掉全部身份声明）。`iss.UpdateUser` 模拟 IAM 里撤销管理员、企业改名，下一次刷新生效。
+
+假的目录接口和内存镜像：
+
+```go
+dir := iss.Directory()
+dir.Grant("svc_example_mirror") // 给服务凭证目录的读权限；要联系方式再加 iamdir.ScopeUsersContact
+dir.PutTenant(iamdir.Tenant{ID: 1001, Name: "Example", LoginDomain: "example.test"})
+dir.PutDepartment(iamdir.Department{ID: 1, TenantID: 1001, Name: "总部"})
+dir.PutDepartment(iamdir.Department{ID: 3, TenantID: 1001, Name: "法务部", ParentID: 1}) // path 自动算出
+dir.PutUser(iamtest.DirectoryUser("user-1", 1001, "wx", 3))                              // 在职、可登录、属于部门 3
+dir.DeleteUser("user-1")  // 留下墓碑；dir.PurgeUser 则不留痕迹，只有全量对账能发现
+
+client, _ := iamdir.NewClient(iamdir.ClientConfig{Caller: caller, BaseURL: iss.URL(), Resource: iamtest.DirectoryResource, HTTPClient: iss.HTTPClient()})
+store := iamtest.NewDirectoryStore() // 实现 iamdir.Store 的内存镜像；测自己的 Store 时换成自己的
+_, err := iamdir.NewSyncer(client, store, iamdir.SyncOptions{}).SyncOnce(ctx, true)
+```
+
+假目录接口支持 `updated_since`、游标翻页、`admins_only`、`status`、`department_id`、`include_deleted`，按接口校验系统 Token 的权限码，联系方式只在有 `directory.users.contact` 时返回。
+
 还可以：`iss.UserToken` 签发用户委托 Token；`iss.RotateKey` / `iss.RetireKey` 模拟密钥轮换；`iss.SetDown(true)` 模拟 IAM 不可达；`iss.AddServiceClient` 和 `iss.Grant` 登记服务凭证与授权，让 `iam.NewCaller` 能取到 Token；`iss.AddLoginClient` 和 `iss.SignIn` 让登录流程不经过任何页面直接完成。
 
 ## 协议与 IAM 特有的约定
 
 SDK 遵循的开放标准：OAuth 2.0（RFC 6749）、PKCE（RFC 7636）、OpenID Connect Core / Discovery / RP-Initiated Logout、JWT Access Token（RFC 9068）、Bearer Token（RFC 6750）、Resource Indicators（RFC 8707）、JWT 客户端断言（RFC 7523）、授权响应的 `iss`（RFC 9207）、撤销（RFC 7009）、内省（RFC 7662）。
 
-IAM 特有的约定只有三处，详见 [docs/protocol.md](docs/protocol.md)：
+IAM 特有的约定有下面几处，详见 [docs/protocol.md](docs/protocol.md)：
 
 1. 声明 `principal_type`：`service` 或 `user`。
 2. Discovery 的扩展成员 `iam_resource_prefix`。SDK 不使用它：资源标识整体由业务配置。
 3. 《Token 验证规范》的校验项与结果映射。
+4. 用户的身份声明 `account_type`、`identity`、`tenant_id`、`tenant_name`、`tenant_domain`。
+5. 目录接口 `/api/directory/v1`。
 
 SDK 不假设 IAM 没有的能力存在：Token Exchange、mTLS 客户端认证、Back-Channel Logout、即时撤销、Device Flow、动态客户端注册、Implicit 和密码模式、`client_secret_post`、RS256 以外的签名算法、多个 `resource` 或多受众的 Token。
 
@@ -373,6 +492,7 @@ make vet     # gofmt 没有输出，go vet 通过
 make build   # CGO_ENABLED=0 go build -trimpath ./...
 make unit    # 单元测试：本地假 Issuer
 make e2e     # 端到端测试：连接真实的 IAM，见 docs/e2e.md
+make mysql   # tenantmig 在真实 MySQL 上的测试，见 docs/tenant-migration.md
 ```
 
 源码注释用英文，工程文档用中文。依赖里与 IAM 同名的库使用相同的主版本（Fiber v2、go-jose v4）。

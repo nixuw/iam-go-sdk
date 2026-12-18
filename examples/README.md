@@ -1,6 +1,6 @@
 # 示例
 
-六个可以直接运行的小工程，每个只演示一件事。配置全部从环境变量读取，仓库里只有占位值。
+七个可以直接运行的小工程，每个只演示一件事。配置全部从环境变量读取，仓库里只有占位值。
 
 | 目录 | 场景 | 框架 |
 | --- | --- | --- |
@@ -10,6 +10,7 @@
 | [provider-fiber](provider-fiber/) | 被调用方 | Fiber v2 |
 | [provider-nethttp](provider-nethttp/) | 被调用方 | net/http |
 | [provider-grpc](provider-grpc/) | 被调用方 | gRPC |
+| [directory-sync](directory-sync/) | 目录同步：把 IAM 的企业、部门、账号同步成本地镜像 | 无 |
 
 每个示例里，业务一侧为接入新增的代码夹在 `// iam:start` 和 `// iam:end` 之间，不超过 20 行；读取配置的代码在 `loadConfig` 里。
 
@@ -23,10 +24,11 @@
 | `APP_BASE_URL` | login-fiber | 应用的对外地址。回调地址是它加 `/callback`，登出回跳地址是它加 `/`，两者都要在 IAM 里登记 |
 | `APP_SESSION_KEY` | login-fiber | 会话密钥，至少 32 字节 |
 | `IAM_RESOURCE` | provider-* | 本应用的资源标识，以 IAM 应用详情页显示的为准 |
-| `IAM_SVC_CLIENT_ID` | caller、caller-grpc | 服务凭证的 Client ID |
-| `IAM_SVC_CLIENT_SECRET` | caller、caller-grpc | 服务凭证的 Secret（`client_secret_basic`） |
+| `IAM_SVC_CLIENT_ID` | caller、caller-grpc、directory-sync | 服务凭证的 Client ID |
+| `IAM_SVC_CLIENT_SECRET` | caller、caller-grpc、directory-sync | 服务凭证的 Secret（`client_secret_basic`） |
 | `IAM_SVC_KEY_ID`、`IAM_SVC_PRIVATE_KEY_FILE` | caller | 已登记公钥的 `kid` 和私钥的 PEM 文件（`private_key_jwt`），设置后代替 Secret |
 | `ORDER_RESOURCE` | caller、caller-grpc | 目标应用的资源标识 |
+| `DIRECTORY_RESOURCE` | directory-sync | 目录服务的资源标识，以 IAM 控制台显示的为准 |
 | `ORDER_API_URL` | caller | 目标的 HTTP 地址 |
 | `ORDER_GRPC_ADDR` | caller-grpc | 目标的 gRPC 地址 |
 | `IAM_ALLOW_INSECURE` | 全部 | 设为 `true` 时允许 http 的 Issuer、不带 Secure 的 Cookie 和明文连接。只用于联调环境 |

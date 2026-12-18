@@ -14,9 +14,14 @@
 
 新增：
 
-- **根包**：账号类型 / 身份 / 请求头 / 运行模式常量；`User`、`Identity` 的 `AccountType`、`Identity`、`TenantID`、`TenantName`、`TenantDomain` 和 `IsPlatformAdmin` / `IsTenantAdmin` / `IsTenantUser`；`ValidateIdentity`、`ParseTenantID`、`FormatTenantID`；业务租户解析 `ResolveBusinessTenant`、`TenantScope`；代用户执行的操作者上下文 `Operator`、`OperatorFromHeaders`。
-- **`iamdir`**：IAM 目录接口客户端、目录同步器（增量 + 每日全量对账）、部门树算法。
-- **`iamtest`**：三种身份的构造函数、`UserTokenFor`、`UpdateUser`。
+- **根包**：账号类型 / 身份 / 请求头 / 运行模式常量；`User`、`Identity` 的 `AccountType`、`Identity`、`TenantID`、`TenantName`、`TenantDomain` 和 `IsPlatformAdmin` / `IsTenantAdmin` / `IsTenantUser`；`ValidateIdentity`、`ParseTenantID`、`FormatTenantID`；业务租户解析 `ResolveBusinessTenant`、`TenantScope`、`User.BusinessTenant` / `Identity.BusinessTenant`；代用户执行的操作者上下文 `Operator`、`OperatorFromHeaders`；上下文里的业务租户和操作者（`ContextWithTenantScope`、`ContextWithOperator` 等）；错误码常量 `CodeTenantContextMismatch`、`CodeTenantRequired`。
+- **`iamdir`**（新包）：IAM 目录接口客户端；目录同步器（1 至 5 分钟增量 + 每日全量对账，不完整不删除，目录骤减时放弃本轮，只同步管理员的模式，按账号单查补录）；`Store` 接口；部门树算法 `DeptPath`、`PathIDs`、`InSubtree`、`SubtreeLike`、`AncestorsOf`。
+- **`tenantmig`**（新包）：存量数据迁入租户的盘点、改写、核对三步和统一的命令行（`Command`）。只用 `database/sql`，不带数据库驱动。
+- **适配**：`iamhttp`、`iamfiber` 的 `ResolveTenant` 中间件、`BusinessTenant`、`TenantScope`、`Operator`；`iamgrpc` 的 `WithOperator`、`Operator`、`BusinessTenant`。
+- **`iamtest`**：三种身份的构造函数、`UserTokenFor`、`UpdateUser`；假的目录接口（`Issuer.Directory()`）和内存镜像 `NewDirectoryStore`。
+- **文档与示例**：README "多租户"一节；`docs/directory.md`、`docs/tenant-migration.md`；`docs/protocol.md` 第 7、8 节；示例 `examples/directory-sync`。
+
+依赖没有变化。`tenantmig` 在真实 MySQL 上的测试放在单独的模块 `tenantmig/mysqltest` 里（`make mysql`），MySQL 驱动不进入 SDK 的 `go.mod`。
 
 ## 1.0.0（未发布）
 

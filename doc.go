@@ -42,7 +42,7 @@
 package iam
 
 // Version is the version of this SDK.
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 // SpecVersion is the version of the Token Validation Specification
 // (《Token 验证规范》) that the Verifier and the adapters implement.
